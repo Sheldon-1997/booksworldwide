@@ -1,0 +1,7 @@
+User-Agent: *
+Allow: /
+Disallow: /api/
+Disallow: /review
+
+Host: https://www.booksworldwide.net
+Sitemap: https://www.booksworldwide.net/sitemap.xml

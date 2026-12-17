@@ -1,0 +1,49 @@
+name: Build and publish the website
+
+# Every push to main is built and checked. The finished site is then placed on
+# the "deploy" branch, where the web server picks it up within a few minutes.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build the site and check it
+        run: npm test
+      - name: Check the forms service
+        run: python3 server/test_forms.py
+      - name: Package the site
+        run: |
+          mkdir -p release
+          tar -czf release/site.tar.gz -C dist/client .
+          (cd release && sha256sum site.tar.gz > site.tar.gz.sha256)
+          cp server/bw_forms.py deploy/server-setup.sh release/
+          echo "$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}" > release/VERSION
+          printf 'Published builds of booksworldwide.net. The source is on the main branch.\n' > release/README.md
+      - name: Publish to the deploy branch
+        run: |
+          cd release
+          git init -q -b deploy
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -q -m "Publish $(cat VERSION)"
+          git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" deploy
+          echo "Published $(cat VERSION)"
