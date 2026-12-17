@@ -63,7 +63,7 @@ inspect() {
   say "Certificates"
   if have certbot; then ls /etc/letsencrypt/live 2>/dev/null | grep -v README || echo "none yet"; else echo "certbot: not installed"; fi
   say "Where the domain points"
-  for name in "$DOMAIN" "$WWW"; do echo "$name -> $(getent hosts "$name" | awk '{print $1}' | tr '\n' ' ')"; done
+  for name in "$DOMAIN" "$WWW"; do echo "$name -> $(getent hosts "$name" | awk '{print $1}' | tr '\n' ' ') (name servers say: $(points_at "$name"))"; done
   say "Can this server reach the mail server"
   python3 - <<'PY' || true
 import socket
@@ -336,20 +336,35 @@ check() {
   fi
 }
 
+# The address a name points at. Asks the domain's own name servers when it
+# can, so a record changed a moment ago is seen without waiting for caches.
+points_at() {
+  local name="$1" ns="" target=""
+  if have dig; then
+    ns="$(dig +short NS "$DOMAIN" 2>/dev/null | head -1 || true)"
+    if [ -n "$ns" ]; then
+      target="$(dig +short A "$name" "@$ns" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+    fi
+  fi
+  [ -n "$target" ] || target="$(getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | head -1 || true)"
+  printf '%s' "$target"
+}
+
 install_ssl() {
   need_root
   have certbot || fail "certbot is not installed on this server."
   [ -e "$NGINX_SITE" ] || fail "Run 'site' first."
-  local here
+  local here name target
   here="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^$' || true)"
   for name in "$DOMAIN" "$WWW"; do
-    local target
-    target="$(getent hosts "$name" | awk '{print $1}' | head -1)"
-    echo "$here" | grep -qx "$target" || fail "$name points at ${target:-nothing}, not at this server yet. Change the DNS records first, wait a few minutes, then run 'ssl' again."
+    target="$(points_at "$name")"
+    echo "$name -> ${target:-nothing}"
+    echo "$here" | grep -qx "$target" || fail "$name points at ${target:-nothing}, not at this server yet. Change the DNS records first, wait a minute, then run 'ssl' again."
   done
   say "Certificate"
   mkdir -p "$ACME_ROOT"
-  certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" -d "$WWW" --agree-tos --register-unsafely-without-email --non-interactive --keep-until-expiring
+  # The deploy hook makes nginx pick up each renewed certificate.
+  certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" -d "$WWW" --agree-tos --register-unsafely-without-email --non-interactive --keep-until-expiring --deploy-hook "systemctl reload nginx"
   local backup
   backup="$(mktemp)"; cp "$NGINX_SITE" "$backup"
   nginx_https_config > "$NGINX_SITE"
