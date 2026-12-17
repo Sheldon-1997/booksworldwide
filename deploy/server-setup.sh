@@ -3,8 +3,10 @@
 #
 #   sudo bash server-setup.sh inspect    Read-only report about the server. Changes nothing.
 #   sudo bash server-setup.sh site       Site folder, self-updater and nginx site (plain http for now).
-#   sudo bash server-setup.sh forms      Forms service. Asks for the mailbox password.
+#   sudo bash server-setup.sh forms      Forms service. Until the password is typed, submissions are saved and their emails wait.
+#   sudo bash server-setup.sh password   Asks for the mailbox password (hidden) and checks the sign-in.
 #   sudo bash server-setup.sh ssl        Certificate and https. Run after the domain points at this server.
+#   sudo bash server-setup.sh check      Asks this server for the main pages and files and prints each answer.
 #   sudo bash server-setup.sh status     Shows what is running, the live version and mail waiting to be sent.
 #   sudo bash server-setup.sh test-mail  Sends one test email to the business inbox.
 #   sudo bash server-setup.sh update     Fetches the newest published site now.
@@ -233,6 +235,8 @@ UNIT
     fail "nginx did not accept the new site, so it was removed again. Nothing else was changed."
   fi
   echo "version $(cat "$SITE_DIR/.version")"
+  # nginx reloads in the background; give the new workers a moment before asking.
+  sleep 2
   curl -s -o /dev/null -w "this server answers for $WWW: %{http_code} (expect 200 or 301)\n" -H "Host: $WWW" http://127.0.0.1/ || true
 }
 
@@ -248,15 +252,6 @@ install_forms() {
   chmod 0700 "$DATA_DIR"
   chown root:"$SERVICE_USER" "$CONF_DIR"
   chmod 0750 "$CONF_DIR"
-  if [ ! -s "$CONF_DIR/password" ]; then
-    printf '\nType the password of the mailbox %s (nothing is shown while typing), then press Enter:\n' "$MAILBOX"
-    IFS= read -rs secret < /dev/tty || fail "The password could not be read. Run this in a terminal."
-    [ -n "$secret" ] || fail "No password was typed."
-    ( umask 077; printf '%s\n' "$secret" > "$CONF_DIR/password" )
-    unset secret
-    chown root:"$SERVICE_USER" "$CONF_DIR/password"
-    chmod 0640 "$CONF_DIR/password"
-  fi
   cat > /etc/systemd/system/bw-forms.service <<UNIT
 [Unit]
 Description=Books Worldwide forms service
@@ -288,12 +283,56 @@ UNIT
   sleep 2
   systemctl is-active --quiet bw-forms || fail "The forms service did not start. See: journalctl -u bw-forms -n 30"
   curl -s --max-time 10 "http://127.0.0.1:$PORT/api/health" && echo
+  if [ -s "$CONF_DIR/password" ]; then
+    mailbox_check
+  else
+    echo "No mailbox password yet. Submissions are saved and their emails wait in the queue."
+    echo "Type it with: sudo bash server-setup.sh password"
+  fi
+}
+
+mailbox_check() {
   say "Mailbox sign-in"
   if sudo -u "$SERVICE_USER" env SMTP_USER="$MAILBOX" SMTP_PASS_FILE="$CONF_DIR/password" DATA_DIR="$DATA_DIR" python3 "$APP_DIR/bw_forms.py" check; then
     echo "Ready. Send a test with: sudo bash server-setup.sh test-mail"
   else
     echo "The mailbox did not accept the sign-in. Submissions are still saved and wait in the queue."
-    echo "To type the password again: sudo rm $CONF_DIR/password && sudo bash server-setup.sh forms"
+    echo "To type the password again: sudo bash server-setup.sh password"
+  fi
+}
+
+set_password() {
+  need_root
+  id "$SERVICE_USER" >/dev/null 2>&1 || fail "Run 'forms' first."
+  mkdir -p "$CONF_DIR"
+  printf '\nType the password of the mailbox %s (nothing is shown while typing), then press Enter:\n' "$MAILBOX"
+  IFS= read -rs secret < /dev/tty || fail "The password could not be read. Run this in a terminal."
+  [ -n "$secret" ] || fail "No password was typed. Nothing was changed."
+  ( umask 077; printf '%s\n' "$secret" > "$CONF_DIR/password.new" )
+  unset secret
+  chown root:"$SERVICE_USER" "$CONF_DIR/password.new"
+  chmod 0640 "$CONF_DIR/password.new"
+  mv -f "$CONF_DIR/password.new" "$CONF_DIR/password"
+  echo "Saved."
+  systemctl restart bw-forms
+  sleep 2
+  mailbox_check
+}
+
+check() {
+  local scheme=http port=80 asset rsc
+  if [ -e "$NGINX_SITE" ] && grep -q "listen 443" "$NGINX_SITE"; then scheme=https; port=443; fi
+  say "What this server answers for $scheme://$WWW"
+  asset="$(cd "$SITE_DIR/current" 2>/dev/null && find _next/static -type f -name '*.js' 2>/dev/null | sort | head -1 || true)"
+  for path in / /books /fiction /nonfiction /childrens /about /contact /distribution /network /faq /returns /privacy /review \
+      /covers/harbor-of-borrowed-light.webp /covers/harbor-of-borrowed-light-back.webp /covers/3d/harbor-of-borrowed-light-front.webp \
+      /books.rsc ${asset:+/$asset} /robots.txt /sitemap.xml /favicon.svg /shipping /no-such-page /api/health; do
+    printf '%-58s %s\n' "$path" "$(curl -s -o /dev/null --max-time 15 -w '%{http_code}  %{content_type}  %{size_download} bytes' --resolve "$WWW:$port:127.0.0.1" "$scheme://$WWW$path" || true)"
+  done
+  echo "expected: 200 everywhere, except /shipping 301 and /no-such-page 404; /api/health needs the forms service"
+  if [ "$scheme" = https ]; then
+    printf '%-58s %s\n' "http://$WWW/" "$(curl -s -o /dev/null --max-time 15 -w '%{http_code} -> %{redirect_url}' -H "Host: $WWW" http://127.0.0.1/ || true)"
+    printf '%-58s %s\n' "https://$DOMAIN/" "$(curl -s -o /dev/null --max-time 15 -w '%{http_code} -> %{redirect_url}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true)"
   fi
 }
 
@@ -345,10 +384,12 @@ case "${1:-}" in
   inspect) inspect ;;
   site) install_site ;;
   forms) install_forms ;;
+  password) set_password ;;
   ssl) install_ssl ;;
+  check) check ;;
   status) status ;;
   update) need_root; "$UPDATER" && echo "now on $(cat "$SITE_DIR/.version")" ;;
   test-mail) need_root; sudo -u "$SERVICE_USER" env SMTP_USER="$MAILBOX" SMTP_PASS_FILE="$CONF_DIR/password" DATA_DIR="$DATA_DIR" python3 "$APP_DIR/bw_forms.py" test ;;
   uninstall) uninstall ;;
-  *) sed -n '2,12p' "$0" 2>/dev/null || echo "Usage: server-setup.sh inspect|site|forms|ssl|status|update|test-mail|uninstall"; exit 1 ;;
+  *) sed -n '2,14p' "$0" 2>/dev/null || echo "Usage: server-setup.sh inspect|site|forms|password|ssl|check|status|update|test-mail|uninstall"; exit 1 ;;
 esac

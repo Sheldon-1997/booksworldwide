@@ -61,8 +61,10 @@ One time, as root on the server:
     curl -fsSL https://raw.githubusercontent.com/Sheldon-1997/booksworldwide/deploy/server-setup.sh -o server-setup.sh
     sudo bash server-setup.sh inspect    # read-only report
     sudo bash server-setup.sh site       # site folder, updater, nginx
-    sudo bash server-setup.sh forms      # forms service; asks for the mailbox password
+    sudo bash server-setup.sh forms      # forms service; submissions are saved from now on
+    sudo bash server-setup.sh password   # asks for the mailbox password, hidden; emails start going out
     sudo bash server-setup.sh ssl        # after the domain points at the server
+    sudo bash server-setup.sh check      # asks the server for the main pages and files
     sudo bash server-setup.sh status
 
 The mailbox password is typed on the server and stored only there, in
